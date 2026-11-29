@@ -12,7 +12,17 @@ separate SQLite files, then exercises:
      same tail cannot re-enter the pool a second time,
   6. refusal to take back already-issued numbers,
   7. process restart persistence of a pending return,
-  8. concurrent allocation/return safety and global number uniqueness.
+  8. background pre-pull when only one local number remains: the last
+     number is issued without waiting for a slow receipt, and a pre-pulled
+     recycled segment with smaller numbers is used only after the current
+     segment is finished,
+  9. a manual pull while the pre-pull is unfinished continues the SAME
+     transaction (no second request, no second grant),
+  10. receipt timeout + station restart: the pull is resumed with the
+      original request id and the grant is stored exactly once,
+  11. going offline while a pre-pull receipt is in flight: the late grant
+      is shelved ('held') and only takes effect after reconnect,
+  12. concurrent allocation/return safety and global number uniqueness.
 """
 from __future__ import annotations
 
@@ -292,7 +302,185 @@ def main() -> int:
                           (grant_fresh,))
         check("该归还中心侧仅一条请求记录", ret_rows == [(1, 1)], str(ret_rows))
 
-        # ---- 8. concurrency: parallel pulls and a parallel return --------
+        # ---- 8. pre-pull on last number; current segment finishes before
+        #      a SMALLER recycled pre-pulled segment; a slow receipt does
+        #      not block issuing ------------------------------------------
+        # Pool currently holds recycled 12..20 (returned by B in test 7).
+        status, data = http("POST", f"{station_a.url}/pull", {})
+        check("工位 A 领到回收段 12..20",
+              status == 200 and data["start_no"] == 12
+              and data["end_no"] == 20 and data["source"] == "recycled",
+              str(data))
+        status, data = http("POST", f"{station_b.url}/pull", {})
+        check("工位 B 领到全新段 21..30",
+              status == 200 and data["start_no"] == 21
+              and data["source"] == "fresh", str(data))
+        n12 = http("POST", f"{station_a.url}/issue")[1]["serial_no"]
+        status, data = http("POST", f"{station_a.url}/return-tail", {})
+        check("工位 A 发出 12 后归还尾段 13..20（入回收池）",
+              n12 == 12 and status == 200, f"n={n12} status={status}")
+
+        alloc_before = _query(common_env["CENTER_DB"],
+                              "SELECT COUNT(*) FROM alloc_requests")[0][0]
+        http("POST", f"{center.url}/sim/slow-segment/1?ms=1200")
+        for expect in range(21, 30):  # 21..29: the 9th issue leaves exactly 1
+            status, data = http("POST", f"{station_b.url}/issue")
+            assert data["serial_no"] == expect, data
+        pend = _wait_for(lambda: _pending_pull(station_b.url), timeout=5)
+        check("余号剩 1 时自动预领已挂起（等回执）",
+              pend is not None and _overview(station_b.url)["local_stock"] == 1,
+              f"pend={pend}")
+        # Wait for the slow receipt: the pre-pulled segment is the recycled
+        # 13..20 (SMALLER numbers) while the current segment still has 30.
+        seg = _wait_for(lambda: _segment(station_b.url, 13, 20), timeout=6)
+        check("预领到号码更小的回收段 13..20 并已入库",
+              seg is not None and seg["source"] == "recycled"
+              and seg["status"] == "active", str(seg))
+        status, data = http("POST", f"{station_b.url}/issue")
+        check("当前段没用完，更小的预领段排队（下一张是 30 不是 13）",
+              data.get("serial_no") == 30, str(data))
+        status, data = http("POST", f"{station_b.url}/issue")
+        check("当前段用完后才启用预领段（再下一张是 13）",
+              data.get("serial_no") == 13, str(data))
+        alloc_after = _query(common_env["CENTER_DB"],
+                             "SELECT COUNT(*) FROM alloc_requests")[0][0]
+        check("整个预领只在中心产生一笔领段请求",
+              alloc_after - alloc_before == 1,
+              f"delta={alloc_after - alloc_before}")
+
+        # Non-blocking check: the last number is issued while the next
+        # pre-pull receipt is still in flight.
+        http("POST", f"{center.url}/sim/slow-segment/1?ms=2000")
+        for expect in range(14, 20):  # 14..19 -> stock 1 (number 20)
+            status, data = http("POST", f"{station_b.url}/issue")
+            assert data["serial_no"] == expect, data
+        pend = _wait_for(lambda: _pending_pull(station_b.url), timeout=5)
+        check("再次预领挂起（慢回执中）", pend is not None, "")
+        t0 = time.monotonic()
+        status, data = http("POST", f"{station_b.url}/issue")
+        elapsed = time.monotonic() - t0
+        check("等回执时最后一张号照常贴出 20（未等慢回执）",
+              data.get("serial_no") == 20 and elapsed < 1.5,
+              f"serial={data.get('serial_no')} elapsed={elapsed:.2f}s")
+        seg = _wait_for(lambda: _segment(station_b.url, 31, 40), timeout=6)
+        check("预领段 31..40 到帐", seg is not None, str(seg))
+        http("POST", f"{center.url}/sim/slow-segment/0")
+
+        # ---- 9. manual pull joins the unfinished pre-pull ----------------
+        # B holds 31..40 (next 31, stock 10).
+        alloc_before = _query(common_env["CENTER_DB"],
+                              "SELECT COUNT(*) FROM alloc_requests")[0][0]
+        http("POST", f"{center.url}/sim/slow-segment/1?ms=2000")
+        for expect in range(31, 40):  # 31..39 -> stock drops to 1 (number 40)
+            status, data = http("POST", f"{station_b.url}/issue")
+            assert data["serial_no"] == expect, data
+        pend = _wait_for(lambda: _pending_pull(station_b.url), timeout=5)
+        check("预领挂起（慢回执中）", pend is not None, "")
+        req_id = pend["request_id"] if pend else None
+        segs_before = len(_overview(station_b.url)["segments"])
+        status, data = http("POST", f"{station_b.url}/pull", {})
+        ov = _overview(station_b.url)
+        alloc_after = _query(common_env["CENTER_DB"],
+                             "SELECT COUNT(*) FROM alloc_requests")[0][0]
+        new_seg = _segment(station_b.url, 41, 50)
+        check("预领未完成时手动领段拿到同一授权 41..50",
+              status == 200 and data.get("start_no") == 41
+              and data.get("end_no") == 50, str(data))
+        check("手动领段未新开请求（中心仍只有一笔）",
+              alloc_after - alloc_before == 1,
+              f"delta={alloc_after - alloc_before}")
+        check("本地只多一个号段、由预领请求交付、待确认清空",
+              len(ov["segments"]) == segs_before + 1
+              and new_seg is not None and new_seg["pull_req_id"] == req_id
+              and ov["pending_calls"] == [],
+              f"segs={len(ov['segments'])} pull_req="
+              f"{new_seg and new_seg['pull_req_id']} req={req_id}")
+        http("POST", f"{center.url}/sim/slow-segment/0")
+
+        # ---- 10. receipt timeout + restart: resume the same request ------
+        # B holds 31..40 (stock 1: number 40) and 41..50 (stock 10).
+        http("POST", f"{center.url}/sim/slow-segment/1?ms=6000")  # > PULL_TIMEOUT
+        status, data = http("POST", f"{station_b.url}/pull", {})
+        check("回执超时（3s）领段未确认", status == 503,
+              str(data.get("error"))[:60])
+        pend = _pending_pull(station_b.url)
+        check("超时后待确认领段仍保留", pend is not None, str(pend))
+        req_id = pend["request_id"] if pend else None
+        check("本地尚未入库 51..60",
+              _segment(station_b.url, 51, 60) is None, "")
+        center_row = _query(common_env["CENTER_DB"],
+                            "SELECT start_no,end_no,replayed FROM alloc_requests "
+                            "WHERE request_id=?", (req_id,))
+        check("中心已提交该授权 51..60（未重放）",
+              center_row == [(51, 60, 0)], str(center_row))
+        # Restart the station with the pull still unconfirmed.
+        station_b.stop()
+        station_b = Service("station-b", "station_app", port_b, env_b)
+        wait_health(f"{station_b.url}/healthz")
+        pend = _pending_pull(station_b.url)
+        check("重启后待确认领段仍在（同一 request_id）",
+              pend is not None and pend["request_id"] == req_id, str(pend))
+        http("POST", f"{center.url}/sim/slow-segment/0")
+        status, data = http("POST", f"{station_b.url}/pull", {})
+        check("重启后续办原请求并拿到 51..60",
+              status == 200 and data.get("start_no") == 51
+              and data.get("end_no") == 60, str(data))
+        center_row = _query(common_env["CENTER_DB"],
+                            "SELECT replayed FROM alloc_requests "
+                            "WHERE request_id=?", (req_id,))
+        segs_51 = [s for s in _overview(station_b.url)["segments"]
+                   if s["start_no"] == 51]
+        check("中心记录重放、同一授权只入本地库一次、待确认清空",
+              center_row == [(1,)] and len(segs_51) == 1
+              and _pending_pull(station_b.url) is None,
+              f"replayed={center_row} segs_51={len(segs_51)}")
+
+        # ---- 11. offline switch: late grant waits for reconnect ----------
+        # A holds nothing active (12..20 was returned in test 8).
+        status, data = http("POST", f"{station_a.url}/pull", {})
+        check("工位 A 领到全新段 61..70",
+              status == 200 and data["start_no"] == 61, str(data))
+        alloc_before = _query(common_env["CENTER_DB"],
+                              "SELECT COUNT(*) FROM alloc_requests "
+                              "WHERE station_id='A'")[0][0]
+        http("POST", f"{center.url}/sim/slow-segment/1?ms=2000")
+        for expect in range(61, 70):  # 61..69 -> stock 1 (number 70)
+            status, data = http("POST", f"{station_a.url}/issue")
+            assert data["serial_no"] == expect, data
+        pend = _wait_for(lambda: _pending_pull(station_a.url), timeout=5)
+        check("预领已挂起，准备断网", pend is not None, "")
+        # Go offline BEFORE the slow receipt arrives.
+        http("POST", f"{station_a.url}/sim/offline/1")
+        seg = _wait_for(lambda: _segment(station_a.url, 71, 80), timeout=6)
+        ov = _overview(station_a.url)
+        check("晚到的授权入库为 held、断网期间不生效",
+              seg is not None and seg["status"] == "held"
+              and ov["local_stock"] == 1 and ov["held_stock"] == 10,
+              f"seg={seg and seg['status']} stock={ov['local_stock']} "
+              f"held={ov['held_stock']}")
+        status, data = http("POST", f"{station_a.url}/issue")
+        check("断网只贴切换前已入库的 70", data.get("serial_no") == 70,
+              str(data))
+        status, data = http("POST", f"{station_a.url}/issue")
+        check("held 段断网不可用，发号硬停止 (409)", status == 409,
+              str(data.get("error"))[:60])
+        http("POST", f"{center.url}/sim/slow-segment/0")
+        http("POST", f"{station_a.url}/sim/offline/0")
+        ov = _overview(station_a.url)
+        seg = _segment(station_a.url, 71, 80)
+        check("复联后晚到授权生效", seg is not None and seg["status"] == "active"
+              and ov["local_stock"] == 10,
+              f"status={seg and seg['status']} stock={ov['local_stock']}")
+        status, data = http("POST", f"{station_a.url}/issue")
+        check("复联后从晚到段贴出 71", data.get("serial_no") == 71, str(data))
+        alloc_after = _query(common_env["CENTER_DB"],
+                             "SELECT COUNT(*) FROM alloc_requests "
+                             "WHERE station_id='A'")[0][0]
+        check("该授权在中心只有一笔请求（未重复领）",
+              alloc_after - alloc_before == 1,
+              f"delta={alloc_after - alloc_before}")
+
+        # ---- 12. concurrency: parallel pulls and a parallel return -------
         def pull(_):
             return http("POST", f"{station_a.url}/pull")
 
@@ -311,7 +499,7 @@ def main() -> int:
                       for i in range(len(ranges) - 1))
         check("中心并发分配的在发号段互不重叠", not overlap, str(ranges))
 
-        # ---- 9. global uniqueness across both stations ------------------
+        # ---- 13. global uniqueness across both stations ------------------
         http("POST", f"{station_a.url}/sync")
         http("POST", f"{station_b.url}/sync")
         center_issued = _query(common_env["CENTER_DB"],
@@ -324,7 +512,7 @@ def main() -> int:
               {r[1] for r in center_issued} == {"A", "B"},
               str(sorted(set(r[1] for r in center_issued))))
 
-        # ---- 10. UI pages render ----------------------------------------
+        # ---- 14. UI pages render ----------------------------------------
         for url, name in ((f"{center.url}/", "中心页"),
                           (f"{station_a.url}/", "工位A页"),
                           (f"{station_b.url}/", "工位B页")):
@@ -370,6 +558,35 @@ def _query(db_path: str, sql: str, params=()):
         return conn.execute(sql, params).fetchall()
     finally:
         conn.close()
+
+
+def _wait_for(predicate, timeout: float = 6.0, interval: float = 0.1):
+    """Poll predicate until it returns a truthy value; None on timeout."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(interval)
+    return None
+
+
+def _overview(url: str) -> dict:
+    return http("GET", f"{url}/api/overview")[1]
+
+
+def _pending_pull(url: str):
+    for p in _overview(url)["pending_calls"]:
+        if p["kind"] == "pull":
+            return p
+    return None
+
+
+def _segment(url: str, start: int, end: int):
+    for s in _overview(url)["segments"]:
+        if s["start_no"] == start and s["end_no"] == end:
+            return s
+    return None
 
 
 if __name__ == "__main__":

@@ -26,43 +26,59 @@
 
 <div class="card">
   网络状态：
-  {% if offline %}<span class="pill bad">模拟断网中（仅用本地余号）</span>
+  {% if offline %}<span class="pill bad">模拟断网中（仅用切换前已入库的余号）</span>
     <form method="post" action="{{ url_for('sim_offline', on=0) }}">
-      <button type="submit" class="primary">恢复联网（自动重试归还并同步号码）</button></form>
+      <button type="submit" class="primary">恢复联网（晚到授权生效 + 续办待确认领段/归还 + 同步号码）</button></form>
   {% else %}<span class="pill ok">在线</span>
     <form method="post" action="{{ url_for('sim_offline', on=1) }}">
       <button type="submit" class="danger">模拟断网</button></form>
   {% endif %}
   &nbsp;｜&nbsp; 本地余号：<code>{{ stock }}</code>
+  {% if held_stock %}&nbsp;｜&nbsp; <span class="pill warn">待复联生效余号：{{ held_stock }}</span>{% endif %}
+</div>
+
+<div class="card">
+  <strong>领段状态：</strong>
+  在线且本地余号只剩 <code>1</code> 个时自动后台预领下一段，等回执期间余号照常可贴。
+  {% if pending_pull %}
+    <br><span class="pill warn">领段进行中 / 待确认</span>
+    请求号 <code>{{ pending_pull.request_id[:18] }}…</code>
+    发起于 {{ pending_pull.created_at }}
+    {% if pending_pull.last_error %}<br>最近错误：<code>{{ pending_pull.last_error }}</code>{% endif %}
+    <br><span class="muted">手动领段、余号用尽时的自动领段、复联都会续办这一笔（同一 request_id），不会另开新请求。</span>
+  {% else %}
+    <br><span class="pill ok">无待确认领段</span>
+  {% endif %}
 </div>
 
 <div class="card">
   <form method="post" action="{{ url_for('issue_one') }}">
     <button type="submit" class="primary">贴一个流水号（发号）</button></form>
   <form method="post" action="{{ url_for('manual_pull') }}">
-    <button type="submit">向中心领号段</button></form>
+    <button type="submit">向中心领号段（有未完成领段时续办同一笔）</button></form>
   <form method="post" action="{{ url_for('return_tail') }}">
     <button type="submit">交班：归还未用尾段（先本地停发）</button></form>
   <form method="post" action="{{ url_for('retry_returns') }}">
     <button type="submit">复联重试待确认归还</button></form>
 </div>
 
-<h2>本地号段（segments）</h2>
+<h2>本地号段（segments，按获取顺序消耗，先用完当前段）</h2>
 <table>
-  <tr><th>授权号</th><th>区间</th><th>下一可用号</th><th>状态</th><th>来源</th><th>获取时间</th><th>归还请求</th></tr>
+  <tr><th>授权号</th><th>区间</th><th>下一可用号</th><th>状态</th><th>来源</th><th>获取时间</th><th>领段请求</th><th>归还请求</th></tr>
   {% for s in segments %}
   <tr>
     <td><code>{{ s.grant_id[:18] }}…</code></td>
     <td>{{ s.start_no }} – {{ s.end_no }}</td>
     <td>{{ s.next_no }}</td>
     <td><span class="pill
-        {{ 'ok' if s.status == 'active' else ('warn' if s.status in ('return_pending','exhausted') else 'bad') }}">
-        {{ s.status }}</span></td>
+        {{ 'ok' if s.status == 'active' else ('warn' if s.status in ('held','return_pending','exhausted') else 'bad') }}">
+        {{ 'held（晚到，待复联生效）' if s.status == 'held' else s.status }}</span></td>
     <td>{{ '回收尾段' if s.source == 'recycled' else '全新号段' }}</td>
     <td>{{ s.acquired_at }}</td>
+    <td>{% if s.pull_req_id %}<code>{{ s.pull_req_id[:16] }}…</code>{% else %}—{% endif %}</td>
     <td>{% if s.return_req_id %}<code>{{ s.return_req_id[:16] }}…</code>{% else %}—{% endif %}</td>
   </tr>
-  {% else %}<tr><td colspan="7" class="muted">暂无号段</td></tr>{% endfor %}
+  {% else %}<tr><td colspan="8" class="muted">暂无号段</td></tr>{% endfor %}
 </table>
 
 <h2>待确认外呼（pending_calls，重启后仍保留）</h2>

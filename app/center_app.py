@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import time
 
 from flask import Flask, redirect, render_template, request, url_for
 
@@ -17,6 +18,7 @@ from common import connect, env, json_error, json_ok, new_id, utcnow
 
 SEGMENT_SIZE = int(os.environ.get("SEGMENT_SIZE", "10"))
 DB_PATH = env("CENTER_DB", "/data/center.db")
+SLOW_SEGMENT_DEFAULT_MS = int(os.environ.get("SLOW_SEGMENT_MS", "2000"))
 
 app = Flask(__name__)
 
@@ -108,6 +110,14 @@ def init_db() -> None:
         conn.execute(
             "INSERT OR IGNORE INTO sim_flags(key, value) VALUES ('lose_return_receipt', 0)"
         )
+        conn.execute(
+            "INSERT OR IGNORE INTO sim_flags(key, value) "
+            "VALUES ('slow_segment_receipt', 0)"
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO sim_flags(key, value) VALUES ('slow_segment_ms', ?)",
+            (str(SLOW_SEGMENT_DEFAULT_MS),),
+        )
     finally:
         conn.close()
 
@@ -115,6 +125,18 @@ def init_db() -> None:
 def get_flag(conn: sqlite3.Connection, key: str) -> bool:
     row = conn.execute("SELECT value FROM sim_flags WHERE key=?", (key,)).fetchone()
     return bool(row and row["value"])
+
+
+def _maybe_slow_receipt(conn: sqlite3.Connection) -> None:
+    """Fault injection: the allocation is already committed; only the
+    receipt back to the station is delayed (simulates a congested network).
+    A station-side timeout then looks like a lost receipt while the grant
+    itself is durable and will be replayed."""
+    if get_flag(conn, "slow_segment_receipt"):
+        row = conn.execute(
+            "SELECT value FROM sim_flags WHERE key='slow_segment_ms'"
+        ).fetchone()
+        time.sleep(int(row["value"]) / 1000.0)
 
 
 # --------------------------------------------------------------------------
@@ -139,6 +161,7 @@ def allocate_segment():
                 "UPDATE alloc_requests SET replayed=1 WHERE request_id=?",
                 (request_id,),
             )
+            _maybe_slow_receipt(conn)
             return json_ok(
                 {
                     "grant_id": replay["grant_id"],
@@ -190,6 +213,7 @@ def allocate_segment():
             (grant_id, station_id, start_no, end_no, source, now),
         )
         conn.commit()
+        _maybe_slow_receipt(conn)
         return json_ok(
             {
                 "grant_id": grant_id,
@@ -383,6 +407,10 @@ def dashboard():
         allocations = conn.execute(
             "SELECT * FROM allocations ORDER BY id"
         ).fetchall()
+        alloc_requests = conn.execute(
+            "SELECT * FROM alloc_requests ORDER BY created_at DESC, rowid DESC "
+            "LIMIT 30"
+        ).fetchall()
         pool = conn.execute(
             "SELECT * FROM recycled_pool ORDER BY id"
         ).fetchall()
@@ -394,6 +422,10 @@ def dashboard():
             "SELECT * FROM issued_numbers ORDER BY serial_no"
         ).fetchall()
         lose_receipt = get_flag(conn, "lose_return_receipt")
+        slow_receipt = get_flag(conn, "slow_segment_receipt")
+        slow_ms = conn.execute(
+            "SELECT value FROM sim_flags WHERE key='slow_segment_ms'"
+        ).fetchone()["value"]
     finally:
         conn.close()
 
@@ -415,10 +447,13 @@ def dashboard():
         next_start=next_start,
         segment_size=SEGMENT_SIZE,
         allocations=allocations,
+        alloc_requests=alloc_requests,
         pool=pool,
         returns=returns,
         issued=issued,
         lose_receipt=lose_receipt,
+        slow_receipt=slow_receipt,
+        slow_ms=slow_ms,
         station_views=station_views,
     )
 
@@ -436,6 +471,25 @@ def sim_lose_receipt(on: int):
     return redirect(url_for("dashboard"))
 
 
+@app.post("/sim/slow-segment/<int:on>")
+def sim_slow_segment(on: int):
+    """Toggle the slow-segment-receipt fault; optional ?ms= sets the delay."""
+    ms = request.values.get("ms", type=int)
+    conn = connect(DB_PATH)
+    try:
+        conn.execute(
+            "UPDATE sim_flags SET value=? WHERE key='slow_segment_receipt'",
+            (1 if on else 0,),
+        )
+        if ms is not None and ms >= 0:
+            conn.execute(
+                "UPDATE sim_flags SET value=? WHERE key='slow_segment_ms'", (ms,)
+            )
+    finally:
+        conn.close()
+    return redirect(url_for("dashboard"))
+
+
 @app.get("/healthz")
 def healthz():
     return json_ok({"service": "center"})
@@ -445,4 +499,5 @@ init_db()
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8000")),
+            threaded=True)

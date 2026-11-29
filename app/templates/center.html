@@ -38,6 +38,18 @@
     <form method="post" action="{{ url_for('sim_lose_receipt', on=1) }}">
       <button type="submit">模拟中心丢回执</button></form>
   {% endif %}
+  <br>
+  <strong>慢回执模拟（领段）：</strong>
+  {% if slow_receipt %}
+    <span class="pill bad">开启（授权已落库，回执延迟 {{ slow_ms }}ms）</span>
+    <form method="post" action="{{ url_for('sim_slow_segment', on=0) }}">
+      <button type="submit">关闭慢回执</button></form>
+  {% else %}
+    <span class="pill ok">关闭</span>
+    <form method="post" action="{{ url_for('sim_slow_segment', on=1) }}">
+      <input name="ms" value="{{ slow_ms }}" size="5"> ms
+      <button type="submit">模拟中心慢回执</button></form>
+  {% endif %}
 </div>
 
 <h2>工位实时视图（代理查询，离线显示不可达）</h2>
@@ -52,8 +64,9 @@
         {% if view.offline %}<span class="pill warn">模拟断网</span>
         {% else %}<span class="pill ok">在线</span>{% endif %}
         ｜ 本地余号：<code>{{ view.local_stock }}</code>
+        {% if view.held_stock %}｜ <span class="pill warn">待复联生效：{{ view.held_stock }}</span>{% endif %}
         ｜ 已发：<code>{{ view.issued | length }}</code>
-        ｜ 待确认归还：<code>{{ view.pending_calls | length }}</code>
+        ｜ 待确认外呼：<code>{{ view.pending_calls | length }}</code>
       </p>
       {% if view.issued %}
         <p>发出号码：
@@ -65,6 +78,21 @@
   </div>
 {% endfor %}
 </div>
+
+<h2>领段请求台账（alloc_requests，幂等：同一 request_id 重放返回同一授权）</h2>
+<table>
+  <tr><th>请求号</th><th>工位</th><th>授权号</th><th>区间</th><th>来源</th><th>被重放</th><th>时间</th></tr>
+  {% for r in alloc_requests %}
+  <tr>
+    <td><code>{{ r.request_id[:16] }}…</code></td><td>{{ r.station_id }}</td>
+    <td><code>{{ r.grant_id[:16] }}…</code></td>
+    <td>{{ r.start_no }} – {{ r.end_no }}</td>
+    <td>{{ '回收再分配' if r.source == 'recycled' else '全新' }}</td>
+    <td>{% if r.replayed %}<span class="pill warn">是（续办/重试命中）</span>{% else %}否{% endif %}</td>
+    <td>{{ r.created_at }}</td>
+  </tr>
+  {% else %}<tr><td colspan="7" class="muted">暂无</td></tr>{% endfor %}
+</table>
 
 <h2>已分配号段（allocations）</h2>
 <table>
