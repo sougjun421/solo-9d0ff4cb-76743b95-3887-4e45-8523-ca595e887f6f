@@ -1,0 +1,52 @@
+services:
+  center:
+    build: .
+    image: serial-issuer:latest
+    container_name: serial-center
+    environment:
+      APP_MODULE: center_app
+      CENTER_DB: /data/center.db
+      SEGMENT_SIZE: "10"
+      STATION_A_URL: http://station-a:8000
+      STATION_B_URL: http://station-b:8000
+    ports:
+      - "8080:8000"
+    volumes:
+      - center-data:/data
+
+  station-a:
+    image: serial-issuer:latest
+    build: .
+    container_name: serial-station-a
+    depends_on:
+      - center
+    environment:
+      APP_MODULE: station_app
+      STATION_ID: A
+      STATION_DB: /data/station_a.db
+      CENTER_URL: http://center:8000
+    ports:
+      - "8081:8000"
+    volumes:
+      - station-a-data:/data
+
+  station-b:
+    image: serial-issuer:latest
+    build: .
+    container_name: serial-station-b
+    depends_on:
+      - center
+    environment:
+      APP_MODULE: station_app
+      STATION_ID: B
+      STATION_DB: /data/station_b.db
+      CENTER_URL: http://center:8000
+    ports:
+      - "8082:8000"
+    volumes:
+      - station-b-data:/data
+
+volumes:
+  center-data:
+  station-a-data:
+  station-b-data:

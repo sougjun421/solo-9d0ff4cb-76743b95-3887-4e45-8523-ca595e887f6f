@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>发号中心</title>
+  <style>
+    body { font-family: system-ui, "PingFang SC", sans-serif; margin: 24px; color: #222; }
+    h1 { font-size: 22px; } h2 { font-size: 17px; margin-top: 28px; }
+    table { border-collapse: collapse; width: 100%; margin-bottom: 12px; font-size: 13px; }
+    th, td { border: 1px solid #ccc; padding: 5px 8px; text-align: left; }
+    th { background: #f2f4f8; }
+    .pill { padding: 2px 8px; border-radius: 10px; font-size: 12px; }
+    .ok { background: #d9f2e0; } .warn { background: #fde9c9; }
+    .bad { background: #f8d7da; } .muted { color: #777; }
+    .card { border: 1px solid #ddd; border-radius: 8px; padding: 14px 18px; margin: 12px 0; }
+    form { display: inline; }
+    button { padding: 5px 12px; border-radius: 6px; border: 1px solid #888;
+             background: #fff; cursor: pointer; }
+    button.primary { background: #1f6feb; color: #fff; border-color: #1f6feb; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    code { background: #f4f4f4; padding: 1px 4px; border-radius: 4px; }
+  </style>
+</head>
+<body>
+<h1>发号中心（独立 SQLite：center.db）</h1>
+
+<div class="card">
+  <strong>下一个全新号段起点：</strong><code>{{ next_start }}</code>
+  ｜ 号段大小：<code>{{ segment_size }}</code>
+  &nbsp;&nbsp;
+  <strong>丢回执模拟：</strong>
+  {% if lose_receipt %}
+    <span class="pill bad">开启（归还已落库但响应 502）</span>
+    <form method="post" action="{{ url_for('sim_lose_receipt', on=0) }}">
+      <button type="submit">关闭丢回执</button></form>
+  {% else %}
+    <span class="pill ok">关闭</span>
+    <form method="post" action="{{ url_for('sim_lose_receipt', on=1) }}">
+      <button type="submit">模拟中心丢回执</button></form>
+  {% endif %}
+</div>
+
+<h2>工位实时视图（代理查询，离线显示不可达）</h2>
+<div class="grid">
+{% for sid, view in station_views.items() %}
+  <div class="card">
+    <strong>工位 {{ sid }}</strong>
+    {% if view is none %}
+      <p class="pill bad">当前不可达（断网或未启动）</p>
+    {% else %}
+      <p>状态：
+        {% if view.offline %}<span class="pill warn">模拟断网</span>
+        {% else %}<span class="pill ok">在线</span>{% endif %}
+        ｜ 本地余号：<code>{{ view.local_stock }}</code>
+        ｜ 已发：<code>{{ view.issued | length }}</code>
+        ｜ 待确认归还：<code>{{ view.pending_calls | length }}</code>
+      </p>
+      {% if view.issued %}
+        <p>发出号码：
+          {% for n in view.issued %}<code>{{ n.serial_no }}</code> {% endfor %}
+        </p>
+      {% endif %}
+      <p class="muted">号段与待确认明细见对应工位页（端口 8081 / 8082）</p>
+    {% endif %}
+  </div>
+{% endfor %}
+</div>
+
+<h2>已分配号段（allocations）</h2>
+<table>
+  <tr><th>授权号</th><th>工位</th><th>区间</th><th>来源</th><th>状态</th><th>发放时间</th><th>归还时间</th></tr>
+  {% for a in allocations %}
+  <tr>
+    <td><code>{{ a.grant_id[:18] }}…</code></td>
+    <td>{{ a.station_id }}</td>
+    <td>{{ a.start_no }} – {{ a.end_no }}</td>
+    <td>{{ '回收再分配' if a.source == 'recycled' else '全新' }}</td>
+    <td><span class="pill {{ 'ok' if a.status == 'issued' else 'warn' }}">{{ a.status }}</span></td>
+    <td>{{ a.issued_at }}</td><td>{{ a.returned_at or '—' }}</td>
+  </tr>
+  {% else %}<tr><td colspan="7" class="muted">暂无</td></tr>{% endfor %}
+</table>
+
+<h2>回收尾段池（recycled_pool）</h2>
+<table>
+  <tr><th>原授权号</th><th>原工位</th><th>尾段区间</th><th>状态</th><th>归还时间</th><th>再分配给</th></tr>
+  {% for p in pool %}
+  <tr>
+    <td><code>{{ p.grant_id[:18] }}…</code></td>
+    <td>{{ p.origin_station_id }}</td>
+    <td>{{ p.start_no }} – {{ p.end_no }}</td>
+    <td><span class="pill
+        {{ 'ok' if p.status == 'available' else ('warn' if p.status == 'allocated' else 'bad') }}">
+        {{ p.status }}</span></td>
+    <td>{{ p.returned_at }}</td><td>{{ p.allocated_station or '—' }}</td>
+  </tr>
+  {% else %}<tr><td colspan="6" class="muted">暂无</td></tr>{% endfor %}
+</table>
+
+<h2>归还请求台账（return_requests，含幂等重放）</h2>
+<table>
+  <tr><th>请求号</th><th>工位</th><th>授权号</th><th>区间</th><th>结果</th><th>时间</th></tr>
+  {% for r in returns %}
+  <tr>
+    <td><code>{{ r.request_id[:16] }}…</code></td><td>{{ r.station_id }}</td>
+    <td><code>{{ r.grant_id[:16] }}…</code></td>
+    <td>{{ r.start_no }} – {{ r.end_no }}</td><td>{{ r.result }}</td>
+    <td>{{ r.created_at }}</td>
+  </tr>
+  {% else %}<tr><td colspan="6" class="muted">暂无</td></tr>{% endfor %}
+</table>
+
+<h2>中心汇总的已发号码（issued_numbers，主键即全局流水号）</h2>
+<p>
+  {% for n in issued %}<code>{{ n.serial_no }}</code>{% if not loop.last %}, {% endif %}
+  {% else %}<span class="muted">工位尚未上报</span>{% endfor %}
+</p>
+</body>
+</html>

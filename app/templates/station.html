@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>工位 {{ station_id }}</title>
+  <style>
+    body { font-family: system-ui, "PingFang SC", sans-serif; margin: 24px; color: #222; }
+    h1 { font-size: 22px; } h2 { font-size: 17px; margin-top: 28px; }
+    table { border-collapse: collapse; width: 100%; margin-bottom: 12px; font-size: 13px; }
+    th, td { border: 1px solid #ccc; padding: 5px 8px; text-align: left; }
+    th { background: #f2f4f8; }
+    .pill { padding: 2px 8px; border-radius: 10px; font-size: 12px; }
+    .ok { background: #d9f2e0; } .warn { background: #fde9c9; }
+    .bad { background: #f8d7da; } .muted { color: #777; }
+    .card { border: 1px solid #ddd; border-radius: 8px; padding: 14px 18px; margin: 12px 0; }
+    form { display: inline; margin-right: 8px; }
+    button { padding: 6px 14px; border-radius: 6px; border: 1px solid #888;
+             background: #fff; cursor: pointer; }
+    button.primary { background: #1f6feb; color: #fff; border-color: #1f6feb; }
+    button.danger { background: #b42318; color: #fff; border-color: #b42318; }
+    code { background: #f4f4f4; padding: 1px 4px; border-radius: 4px; }
+  </style>
+</head>
+<body>
+<h1>检定工位 {{ station_id }}（独立 SQLite：station_{{ station_id|lower }}.db）</h1>
+
+<div class="card">
+  网络状态：
+  {% if offline %}<span class="pill bad">模拟断网中（仅用本地余号）</span>
+    <form method="post" action="{{ url_for('sim_offline', on=0) }}">
+      <button type="submit" class="primary">恢复联网（自动重试归还并同步号码）</button></form>
+  {% else %}<span class="pill ok">在线</span>
+    <form method="post" action="{{ url_for('sim_offline', on=1) }}">
+      <button type="submit" class="danger">模拟断网</button></form>
+  {% endif %}
+  &nbsp;｜&nbsp; 本地余号：<code>{{ stock }}</code>
+</div>
+
+<div class="card">
+  <form method="post" action="{{ url_for('issue_one') }}">
+    <button type="submit" class="primary">贴一个流水号（发号）</button></form>
+  <form method="post" action="{{ url_for('manual_pull') }}">
+    <button type="submit">向中心领号段</button></form>
+  <form method="post" action="{{ url_for('return_tail') }}">
+    <button type="submit">交班：归还未用尾段（先本地停发）</button></form>
+  <form method="post" action="{{ url_for('retry_returns') }}">
+    <button type="submit">复联重试待确认归还</button></form>
+</div>
+
+<h2>本地号段（segments）</h2>
+<table>
+  <tr><th>授权号</th><th>区间</th><th>下一可用号</th><th>状态</th><th>来源</th><th>获取时间</th><th>归还请求</th></tr>
+  {% for s in segments %}
+  <tr>
+    <td><code>{{ s.grant_id[:18] }}…</code></td>
+    <td>{{ s.start_no }} – {{ s.end_no }}</td>
+    <td>{{ s.next_no }}</td>
+    <td><span class="pill
+        {{ 'ok' if s.status == 'active' else ('warn' if s.status in ('return_pending','exhausted') else 'bad') }}">
+        {{ s.status }}</span></td>
+    <td>{{ '回收尾段' if s.source == 'recycled' else '全新号段' }}</td>
+    <td>{{ s.acquired_at }}</td>
+    <td>{% if s.return_req_id %}<code>{{ s.return_req_id[:16] }}…</code>{% else %}—{% endif %}</td>
+  </tr>
+  {% else %}<tr><td colspan="7" class="muted">暂无号段</td></tr>{% endfor %}
+</table>
+
+<h2>待确认外呼（pending_calls，重启后仍保留）</h2>
+<table>
+  <tr><th>请求号</th><th>类型</th><th>授权号</th><th>创建时间</th><th>最近错误</th></tr>
+  {% for p in pending %}
+  <tr>
+    <td><code>{{ p.request_id[:18] }}…</code></td><td>{{ p.kind }}</td>
+    <td>{% if p.grant_id %}<code>{{ p.grant_id[:16] }}…</code>{% else %}—{% endif %}</td>
+    <td>{{ p.created_at }}</td><td>{{ p.last_error or '—' }}</td>
+  </tr>
+  {% else %}<tr><td colspan="5" class="muted">无</td></tr>{% endfor %}
+</table>
+
+<h2>本工位发出的号码（serial_issues，最近 100 条）</h2>
+<p>
+  {% for n in issued %}<code>{{ n.serial_no }}</code>
+    <span class="muted">{{ '已同步' if n.synced else '未同步' }}</span>{% if not loop.last %}，{% endif %}
+  {% else %}<span class="muted">尚未发号</span>{% endfor %}
+</p>
+</body>
+</html>
